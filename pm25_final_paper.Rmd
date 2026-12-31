@@ -1,0 +1,533 @@
+---
+title: "Peramalan PM2.5 DKI4 Lubang Buaya dengan Fungsi Transfer, SETAR-Tree, dan Hybrid"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(message = FALSE, warning = FALSE, fig.width = 9, fig.height = 4)
+```
+
+# 1. Input data
+
+```{r}
+# install.packages(c("readxl", "TSA", "forecast", "tseries"))
+library(readxl)
+library(TSA)
+library(forecast)
+library(tseries)
+
+data <- as.data.frame(read_excel("Data_ISPU_DKI4_2024_2025.xlsx"))
+data$tgl <- as.Date(data$tgl)
+var <- c("pm25", "so2", "co", "o3", "no2")
+head(data[, c("tgl", var)])
+nrow(data)
+```
+
+Output: PM2.5. Input: SO2, CO, O3, NO2. 
+Taraf signifikansi semua uji adalah 5%. H0 ditolak bila p-value < 0,05.
+
+```{r}
+keputusan <- function(p) ifelse(p < 0.05, "Tolak H0", "Gagal tolak H0")
+```
+
+# 2. Statistik deskriptif
+
+```{r}
+deskriptif <- data.frame()
+for (j in var) {
+  x <- na.omit(data[, j])
+  deskriptif <- rbind(deskriptif, data.frame(
+    Variabel = j, N = length(x), Kosong = sum(is.na(data[, j])),
+    Rata2 = mean(x), SD = sd(x), Min = min(x), Median = median(x), Maks = max(x),
+    Skewness = mean((x - mean(x))^3) / sd(x)^3))
+}
+knitr::kable(deskriptif, digits = 2)
+```
+
+```{r, fig.height=8}
+par(mfrow = c(5, 1), mar = c(2, 4, 1, 1))
+for (j in var) plot(data$tgl, data[, j], type = "l", xlab = "", ylab = j)
+```
+
+```{r}
+boxplot(data$pm25 ~ format(data$tgl, "%Y-%m"), las = 2, xlab = "", ylab = "PM2.5", main = "PM2.5 per bulan")
+knitr::kable(cor(data[, var], use = "complete.obs"), digits = 2, caption = "Korelasi")
+```
+
+PM2.5 paling tinggi pada Mei–Agustus dan paling rendah pada Desember 2024–Maret 2025. SO2 beberapa kali berubah level secara mendadak.
+
+# 3. Pembagian in-sample dan out-of-sample
+
+```{r}
+N <- nrow(data)
+n <- 0.8 * N
+c(in_sample = n, out_of_sample = N - n)
+data$tgl[c(1, n, n + 1, N)]
+```
+
+Dipakai pembagian 80:20. In-sample (560 hari) memuat lebih dari satu tahun, jadi musim hujan dan kemarau sudah terwakili. Out-of-sample (140 hari) memuat musim kemarau dan awal musim hujan.
+
+**Nilai kosong.** Imputasi hanya dilakukan di in-sample dengan interpolasi. Nilai kosong di out-of-sample dibiarkan.
+
+```{r}
+isi <- data[, var]
+for (j in var) isi[1:n, j] <- na.interp(ts(data[1:n, j]))
+colSums(is.na(isi[1:n, ]))
+colSums(is.na(isi[(n + 1):N, ]))
+```
+
+# 4. Transformasi Box-Cox
+
+```{r, fig.height=6}
+par(mfrow = c(2, 3))
+hasil_bc <- data.frame()
+for (j in var) {
+  bc <- BoxCox.ar(isi[1:n, j], lambda = seq(-0.5, 1.5, 0.05))
+  title(j)
+  hasil_bc <- rbind(hasil_bc, data.frame(Variabel = j, Lambda = bc$mle, Batas_bawah = min(bc$ci), Batas_atas = max(bc$ci)))
+}
+knitr::kable(hasil_bc)
+```
+
+- PM2.5: selang memuat 0,5, jadi dipakai akar kuadrat.
+- SO2: selang memuat 1, jadi tidak perlu ditransformasi.
+- CO, O3, NO2: selang tidak memuat 1, 0,5, maupun 0, jadi dipakai lambda taksirannya.
+
+```{r}
+lambda <- c(pm25 = 0.5, so2 = 1, co = 0.3, o3 = 0.35, no2 = 0.35)
+Z <- isi
+for (j in var) Z[, j] <- BoxCox(isi[, j], lambda[j])
+```
+
+# 5. Uji stasioneritas
+
+- ADF: H0 = data tidak stasioner (ada akar unit), H1 = data stasioner.
+- KPSS: H0 = data stasioner, H1 = data tidak stasioner.
+
+```{r}
+uji_stasioner <- function(x, nama) {
+  adf  <- adf.test(x)$p.value
+  kpss <- kpss.test(x)$p.value
+  data.frame(Data = nama, p_ADF = adf, ADF = keputusan(adf), p_KPSS = kpss, KPSS = keputusan(kpss))
+}
+level <- data.frame(); diff1 <- data.frame()
+for (j in var) {
+  level <- rbind(level, uji_stasioner(Z[1:n, j], j))
+  diff1 <- rbind(diff1, uji_stasioner(diff(Z[1:n, j]), j))
+}
+knitr::kable(level, digits = 3, caption = "Level")
+knitr::kable(diff1, digits = 3, caption = "Setelah differencing 1 kali")
+```
+
+Pada level, KPSS menolak H0 untuk semua variabel. ADF juga gagal menolak akar unit, kecuali NO2. Karena tidak ada variabel yang dinyatakan stasioner oleh kedua uji, semua di-differencing satu kali. Setelah itu kedua uji menyatakan semua variabel stasioner, jadi **d = 1**.
+
+# 6. Pemodelan fungsi transfer (metode LTF)
+
+## 6.1 Bobot bebas pada level
+
+PM2.5 diregresikan terhadap semua input pada lag 0 sampai 7, dengan error AR(1).
+
+```{r}
+buat_lag <- function(data_input) {
+  hasil <- NULL
+  for (j in c("so2", "co", "o3", "no2")) {
+    lagnya <- embed(data_input[, j], 8)
+    colnames(lagnya) <- paste0(j, "_", 0:7)
+    hasil <- cbind(hasil, lagnya)
+  }
+  hasil
+}
+X_lag  <- buat_lag(Z[1:n, ])
+y      <- Z$pm25[8:n]
+bebas0 <- Arima(y, order = c(1, 0, 0), xreg = X_lag)
+error0 <- as.numeric(y - coef(bebas0)["intercept"] - X_lag %*% coef(bebas0)[colnames(X_lag)])
+coef(bebas0)["ar1"]
+acf(error0, main = "ACF error (level)")
+knitr::kable(uji_stasioner(error0, "error"), digits = 3)
+```
+
+Koefisien AR mendekati 1, ACF turun lambat, dan kedua uji menyatakan error tidak stasioner. Jadi PM2.5 dan semua input memakai differencing.
+
+## 6.2 Identifikasi ordo (b, r, s)
+
+```{r}
+dZ    <- as.data.frame(diff(as.matrix(Z[1:n, ])))
+X_lag <- buat_lag(dZ)
+y     <- dZ$pm25[8:(n - 1)]
+bebas <- Arima(y, order = c(1, 0, 0), xreg = X_lag)
+t_hitung <- coef(bebas) / sqrt(diag(bebas$var.coef))
+tabel_t  <- matrix(t_hitung[colnames(X_lag)], nrow = 4, byrow = TRUE)
+rownames(tabel_t) <- c("so2", "co", "o3", "no2"); colnames(tabel_t) <- paste("lag", 0:7)
+knitr::kable(tabel_t, digits = 2, caption = "Nilai t bobot bebas")
+```
+
+Uji t untuk lag 0 (H0: bobot lag 0 = 0) dan uji Wald untuk lag 1–7 sekaligus (H0: semua bobot lag 1–7 = 0):
+
+```{r}
+hasil <- data.frame()
+for (j in c("so2", "co", "o3", "no2")) {
+  p0   <- 2 * pnorm(-abs(t_hitung[paste0(j, "_0")]))
+  nama <- paste0(j, "_", 1:7)
+  wald <- t(coef(bebas)[nama]) %*% solve(bebas$var.coef[nama, nama]) %*% coef(bebas)[nama]
+  p17  <- pchisq(as.numeric(wald), df = 7, lower.tail = FALSE)
+  hasil <- rbind(hasil, data.frame(Input = j, p_lag0 = format.pval(p0, digits = 3, eps = 0.0001), Lag_0 = keputusan(p0), p_lag1_7 = p17, Lag_1_sampai_7 = keputusan(p17)))
+}
+rownames(hasil) <- NULL
+knitr::kable(hasil, digits = 4)
+```
+
+- SO2, CO, O3: hanya lag 0 yang signifikan, jadi (b, r, s) = (0, 0, 0). SO2 lag 6 sedikit melewati batas (t = −1,98), tetapi uji gabungan lag 1–7 tidak signifikan, jadi tidak dimasukkan.
+- NO2: tidak signifikan, jadi dikeluarkan.
+
+## 6.3 Identifikasi model error
+
+```{r}
+error1 <- as.numeric(y - coef(bebas)["intercept"] - X_lag %*% coef(bebas)[colnames(X_lag)])
+par(mfrow = c(1, 2)); acf(error1, main = "ACF error"); pacf(error1, main = "PACF error")
+data.frame(Model = c("AR(1)", "MA(1)", "AR(2)", "MA(2)", "ARMA(1,1)"),
+           AIC = c(AIC(Arima(error1, order = c(1, 0, 0))), AIC(Arima(error1, order = c(0, 0, 1))),
+                   AIC(Arima(error1, order = c(2, 0, 0))), AIC(Arima(error1, order = c(0, 0, 2))),
+                   AIC(Arima(error1, order = c(1, 0, 1)))))
+```
+
+AIC terkecil adalah ARMA(1,1).
+
+## 6.4 Estimasi parameter
+
+Karena ordo semua input (0, 0, 0), model bisa diestimasi dengan `Arima()` dan `xreg`. H0: parameter = 0.
+
+```{r}
+input <- c("so2", "co", "o3")
+Y  <- Z$pm25
+X  <- as.matrix(Z[, input])
+tf <- Arima(Y[1:n], order = c(1, 1, 1), xreg = X[1:n, ])
+se <- sqrt(diag(tf$var.coef))
+p  <- 2 * pnorm(-abs(coef(tf) / se))
+knitr::kable(data.frame(Estimasi = coef(tf), SE = se, t = coef(tf) / se, p_value = format.pval(p, digits = 3, eps = 0.0001), Keputusan = keputusan(p)), digits = 4)
+```
+
+Semua parameter signifikan.
+
+## 6.5 Uji diagnostik
+
+| Uji | H0 |
+|---|---|
+| Ljung-Box | residual tidak berautokorelasi |
+| Q0 (korelasi silang) | residual tidak berkorelasi dengan input |
+| Jarque-Bera | residual berdistribusi normal |
+| McLeod-Li | varians residual konstan (tidak ada efek ARCH) |
+
+```{r}
+res <- as.numeric(residuals(tf))
+p <- c(Box.test(res, lag = 12, type = "Ljung-Box", fitdf = 2)$p.value,
+       Box.test(res, lag = 24, type = "Ljung-Box", fitdf = 2)$p.value)
+for (j in input) {
+  prewhite <- as.numeric(residuals(auto.arima(dZ[, j], d = 0, seasonal = FALSE)))
+  silang   <- ccf(res[-1], prewhite, lag.max = 12, plot = FALSE)
+  r  <- silang$acf[silang$lag >= 0]
+  m  <- n - 1
+  Q0 <- m * (m + 2) * sum(r^2 / (m - 0:12))
+  p  <- c(p, pchisq(Q0, df = 12, lower.tail = FALSE))
+}
+p <- c(p, jarque.bera.test(res)$p.value, Box.test(res^2, lag = 12, type = "Ljung-Box")$p.value)
+knitr::kable(data.frame(Uji = c("Ljung-Box lag 12", "Ljung-Box lag 24", "Q0 SO2", "Q0 CO", "Q0 O3", "Jarque-Bera", "McLeod-Li lag 12"),
+                        p_value = format.pval(p, digits = 3, eps = 0.0001), Keputusan = keputusan(p)))
+par(mfrow = c(1, 2)); acf(res, main = "ACF residual"); qqnorm(res); qqline(res)
+```
+
+Tidak ada bukti autokorelasi residual maupun korelasi residual dengan input, jadi model layak. Residual tidak normal dan variansnya tidak konstan. 
+
+# 7. Uji nonlinearitas
+
+Uji Terasvirta. H0: data linear, H1: data nonlinear. Dipakai lag 1 sampai 7, sama dengan lag pada identifikasi fungsi transfer. Karena ada 7 uji untuk tiap data, ditampilkan juga p-value dengan koreksi Holm.
+
+```{r}
+uji_terasvirta <- function(x) {
+  p <- c()
+  for (k in 1:7) p[k] <- terasvirta.test(ts(x), lag = k)$p.value
+  p_Holm <- p.adjust(p, method = "holm")
+  data.frame(Lag = 1:7, p_value = format.pval(p, digits = 3, eps = 0.0001), Keputusan = keputusan(p),
+             p_Holm = format.pval(p_Holm, digits = 3, eps = 0.0001), Keputusan_Holm = keputusan(p_Holm))
+}
+knitr::kable(uji_terasvirta(Y[1:n]), caption = "PM2.5")
+knitr::kable(uji_terasvirta(res), caption = "Residual TF")
+```
+
+- PM2.5: linearitas ditolak pada lag 1, 2, dan 3, tetapi tidak pada lag 4 sampai 7. Dengan koreksi Holm keputusannya sama.
+- Residual TF: linearitas ditolak pada semua lag kecuali lag 6. Dengan koreksi Holm, linearitas masih ditolak pada lag 1. Jadi ada indikasi pola nonlinear yang belum ditangkap TF, dan residualnya dimodelkan dengan SETAR-Tree.
+
+# 8. Pemodelan SETAR-Tree
+
+SETAR-Tree memecah data berdasarkan satu lag dan satu threshold, lalu membuat model AR(p) di tiap daun (Godahewa dkk., 2023). Simpul dipecah bila uji F signifikan (alpha 5%, dibagi 2 di tiap tingkat) dan galat turun minimal 3%.
+
+```{r}
+setar_tree <- function(X, y, nmin, depth, alpha = 0.05) {
+  p <- ncol(X); n <- length(y)
+  model <- lm.fit(X, y)
+  sse0  <- sum(model$residuals^2)
+  sse_min <- Inf
+  # cari lag dan threshold terbaik
+  if (depth > 0 & n > 2 * p + 2) {
+    for (j in 1:p) {
+      for (batas in seq(min(X[, j]), max(X[, j]), length.out = 15)) {
+        kiri <- X[, j] < batas
+        if (sum(kiri) >= nmin & sum(!kiri) >= nmin) {
+          sse <- sum(lm.fit(X[kiri, ], y[kiri])$residuals^2) + sum(lm.fit(X[!kiri, ], y[!kiri])$residuals^2)
+          if (sse < sse_min) { sse_min <- sse; lag_pilih <- j; thr <- batas }
+        }
+      }
+    }
+  }
+  # cek apakah perlu dipecah
+  if (sse_min < Inf) {
+    F_hit <- ((sse0 - sse_min) / (p + 1)) / (sse_min / (n - 2 * p - 2))
+    p_val <- pf(F_hit, p + 1, n - 2 * p - 2, lower.tail = FALSE)
+    if (p_val < alpha & (sse0 - sse_min) / sse0 >= 0.03) {
+      kiri <- X[, lag_pilih] < thr
+      return(list(lag = lag_pilih, thr = thr,
+                  kiri  = setar_tree(X[kiri, ], y[kiri], nmin, depth - 1, alpha / 2),
+                  kanan = setar_tree(X[!kiri, ], y[!kiri], nmin, depth - 1, alpha / 2)))
+    }
+  }
+  list(koef = model$coefficients, n = n)
+}
+
+# ramalan 1 langkah, x = nilai lag 1, lag 2, ..., lag p
+prediksi <- function(tree, x) {
+  while (is.null(tree$koef)) {
+    if (x[tree$lag] < tree$thr) tree <- tree$kiri else tree <- tree$kanan
+  }
+  sum(tree$koef * x)
+}
+
+fit_tree <- function(z, p, nmin, depth) {
+  E <- embed(z, p + 1)
+  setar_tree(E[, -1], E[, 1], nmin, depth)
+}
+
+lihat_tree <- function(tree, spasi = "") {
+  if (!is.null(tree$koef)) {
+    cat(spasi, "daun, n =", tree$n, ", koefisien:", round(tree$koef, 3), "\n")
+  } else {
+    cat(spasi, "lag", tree$lag, "<", round(tree$thr, 3), "\n");  lihat_tree(tree$kiri, paste0(spasi, "    "))
+    cat(spasi, "lag", tree$lag, ">=", round(tree$thr, 3), "\n"); lihat_tree(tree$kanan, paste0(spasi, "    "))
+  }
+}
+```
+
+## 8.1 Hyperparameter tuning
+
+In-sample dibagi lagi menjadi data latih (80%) dan validasi (20%). Dipilih kombinasi dengan RMSE validasi terkecil.
+
+- `p`: jumlah lag, 2 sampai 12
+- `nmin`: ukuran simpul minimal, p + 1 (bawaan paket `setartree`), 30, 60, 90
+- `depth`: kedalaman pohon, 1 sampai 3
+
+```{r}
+nt <- 0.8 * n
+tuning <- function(z) {
+  grid <- expand.grid(p = 2:12, nmin = c(1, 30, 60, 90), depth = 1:3)
+  grid$nmin <- pmax(grid$nmin, grid$p + 1)
+  for (i in 1:nrow(grid)) {
+    p <- grid$p[i]; zz <- z; galat <- c()
+    tree <- fit_tree(z[1:nt], p, grid$nmin[i], grid$depth[i])
+    for (t in (nt + 1):n) {
+      pred  <- prediksi(tree, zz[(t - 1):(t - p)])
+      galat <- c(galat, z[t] - pred)
+      if (is.na(zz[t])) zz[t] <- pred          # nilai kosong diganti ramalannya
+    }
+    grid$RMSE[i] <- sqrt(mean(galat^2, na.rm = TRUE))
+  }
+  grid[order(round(grid$RMSE, 6), grid$depth, grid$p, -grid$nmin), ]
+}
+
+# data latih diimputasi, data validasi dibiarkan
+Zt <- data[1:n, var]
+for (j in var) {
+  Zt[1:nt, j] <- na.interp(ts(data[1:nt, j]))
+  Zt[, j] <- BoxCox(Zt[, j], lambda[j])
+}
+```
+
+## 8.2 SETAR-Tree untuk PM2.5
+
+```{r}
+tuning_Y <- tuning(Zt$pm25)
+knitr::kable(head(tuning_Y, 5), digits = 4, row.names = FALSE)
+pY <- tuning_Y$p[1]
+tree_Y <- fit_tree(Y[1:n], pY, tuning_Y$nmin[1], tuning_Y$depth[1])
+lihat_tree(tree_Y)
+```
+
+Pohon terbaik hanya punya satu daun, artinya tidak ada pemecahan yang memenuhi syarat dan modelnya sama dengan AR(4).
+
+# 9. Pemodelan hybrid TF–SETAR-Tree
+
+Ramalan hybrid = ramalan TF + ramalan residual TF dari SETAR-Tree.
+
+```{r}
+# residual TF untuk tuning
+Xt   <- as.matrix(Zt[, input])
+tf_t <- Arima(Zt$pm25[1:nt], order = c(1, 1, 1), xreg = Xt[1:nt, ])
+res_t <- as.numeric(residuals(tf_t))
+for (t in (nt + 1):n) {
+  m <- Arima(Zt$pm25[1:(t - 1)], model = tf_t, xreg = Xt[1:(t - 1), ])
+  res_t[t] <- Zt$pm25[t] - forecast(m, xreg = Xt[t, , drop = FALSE])$mean[1]
+}
+tuning_A <- tuning(res_t)
+knitr::kable(head(tuning_A, 5), digits = 4, row.names = FALSE)
+pA <- tuning_A$p[1]
+tree_A <- fit_tree(res, pA, tuning_A$nmin[1], tuning_A$depth[1])
+lihat_tree(tree_A)
+```
+
+**Uji residual hybrid** (H0 sama dengan bagian 6.5 dan 7):
+
+```{r}
+E <- embed(res, pA + 1)
+res_h <- c()
+for (i in 1:nrow(E)) res_h[i] <- E[i, 1] - prediksi(tree_A, E[i, -1])
+p <- c(Box.test(res_h, lag = 12, type = "Ljung-Box")$p.value, Box.test(res_h, lag = 24, type = "Ljung-Box")$p.value)
+knitr::kable(data.frame(Uji = c("Ljung-Box lag 12", "Ljung-Box lag 24"), p_value = p, Keputusan = keputusan(p)), digits = 4)
+knitr::kable(uji_terasvirta(res_h), caption = "Uji Terasvirta residual hybrid")
+```
+
+Semua uji gagal menolak H0: tidak ada bukti autokorelasi maupun nonlinearitas yang tersisa pada residual hybrid.
+
+# 10. Peramalan 1, 7, dan 30 hari ke depan
+
+Dari setiap hari di out-of-sample dibuat ramalan 1 sampai 30 hari ke depan. Ada dua skenario untuk TF dan Hybrid:
+
+- **Input diramal:** SO2, CO, dan O3 di masa depan diramal dulu dengan ARIMA. Ini hasil utama.
+- **Input aktual:** memakai nilai SO2, CO, dan O3 yang sebenarnya. Hanya digunakan sebagai pembanding, karena nilainya belum diketahui saat meramal.
+
+```{r}
+H <- 30
+asal <- n:(N - 1)
+kosong <- matrix(NA, length(asal), H)
+TF_ramal <- kosong; TF_aktual <- kosong; HY_ramal <- kosong; HY_aktual <- kosong; ST <- kosong
+
+arima_so2 <- auto.arima(X[1:n, "so2"], d = 1, seasonal = FALSE)
+arima_co  <- auto.arima(X[1:n, "co"],  d = 1, seasonal = FALSE)
+arima_o3  <- auto.arima(X[1:n, "o3"],  d = 1, seasonal = FALSE)
+
+# bobot psi, untuk meneruskan ramalan residual ke hari-hari berikutnya
+psi <- cumsum(c(1, ARMAtoMA(ar = coef(tf)["ar1"], ma = coef(tf)["ma1"], lag.max = H - 1)))
+
+Ys <- Y          # deret PM2.5 untuk SETAR-Tree
+a  <- res        # residual TF, dilanjutkan di out-of-sample
+
+for (i in 1:length(asal)) {
+  t <- asal[i]
+  h <- min(H, N - t)
+
+  # tambah data hari t (bila kosong, diganti ramalannya)
+  if (i > 1) {
+    a[t] <- Y[t] - TF_aktual[i - 1, 1]
+    if (is.na(a[t]))  a[t]  <- prediksi(tree_A, a[(t - 1):(t - pA)])
+    if (is.na(Ys[t])) Ys[t] <- prediksi(tree_Y, Ys[(t - 1):(t - pY)])
+  }
+
+  # fungsi transfer
+  model_t <- Arima(Y[1:t], model = tf, xreg = X[1:t, ])
+  X_ramal <- cbind(so2 = forecast(Arima(X[1:t, "so2"], model = arima_so2), h = h)$mean,
+                   co  = forecast(Arima(X[1:t, "co"],  model = arima_co),  h = h)$mean,
+                   o3  = forecast(Arima(X[1:t, "o3"],  model = arima_o3),  h = h)$mean)
+  TF_ramal[i, 1:h]  <- forecast(model_t, xreg = X_ramal)$mean
+  TF_aktual[i, 1:h] <- forecast(model_t, xreg = X[(t + 1):(t + h), , drop = FALSE])$mean
+
+  # SETAR-Tree dan ramalan residual (rekursif)
+  y_ramal <- Ys[1:t]
+  a_ramal <- a[1:t]
+  for (k in 1:h) {
+    y_ramal[t + k] <- prediksi(tree_Y, y_ramal[(t + k - 1):(t + k - pY)])
+    a_ramal[t + k] <- prediksi(tree_A, a_ramal[(t + k - 1):(t + k - pA)])
+    ST[i, k] <- y_ramal[t + k]
+    tambahan <- sum(psi[k:1] * a_ramal[(t + 1):(t + k)])
+    HY_ramal[i, k]  <- TF_ramal[i, k]  + tambahan
+    HY_aktual[i, k] <- TF_aktual[i, k] + tambahan
+  }
+}
+```
+
+# 11. Akurasi ramalan
+
+Ramalan dikembalikan ke skala ISPU. Hari yang PM2.5 atau inputnya kosong tidak dihitung.
+
+```{r}
+ambil <- function(h) {
+  i <- 1:(length(asal) - h + 1)
+  hasil <- cbind(TF_ramal[i, h], ST[i, h], HY_ramal[i, h], TF_aktual[i, h], HY_aktual[i, h])
+  hasil <- data.frame(data$tgl[asal[i] + h], data$pm25[asal[i] + h], InvBoxCox(hasil, 0.5))
+  names(hasil) <- c("tgl", "aktual", "TF", "SETAR_Tree", "Hybrid", "TF_aktual", "Hybrid_aktual")
+  na.omit(hasil)
+}
+
+akurasi <- data.frame()
+for (h in c(1, 7, 30)) {
+  d <- ambil(h)
+  for (m in c("TF", "SETAR_Tree", "Hybrid", "TF_aktual", "Hybrid_aktual")) {
+    e <- d$aktual - d[, m]
+    akurasi <- rbind(akurasi, data.frame(Horizon = h, n = nrow(d), Model = m,
+                     RMSE = sqrt(mean(e^2)), MAE = mean(abs(e)), MAPE = 100 * mean(abs(e / d$aktual))))
+  }
+}
+utama <- akurasi$Model %in% c("TF", "SETAR_Tree", "Hybrid")
+knitr::kable(akurasi[utama, ], digits = 2, row.names = FALSE, caption = "Hasil utama (input diramal)")
+knitr::kable(akurasi[!utama, ], digits = 2, row.names = FALSE, caption = "Pembanding (input aktual)")
+```
+
+```{r, fig.height=9}
+par(mfrow = c(3, 1), mar = c(3, 4, 2, 1))
+for (h in c(1, 7, 30)) {
+  d <- ambil(h)
+  plot(d$tgl, d$aktual, type = "l", ylim = c(10, 140), xlab = "", ylab = "ISPU PM2.5", main = paste("Ramalan", h, "hari ke depan (input diramal)"))
+  lines(d$tgl, d$TF, col = "blue", lwd = 2)
+  lines(d$tgl, d$SETAR_Tree, col = "orange", lwd = 2)
+  lines(d$tgl, d$Hybrid, col = "red", lwd = 2, lty = 2)
+  legend("topright", c("Aktual", "TF", "SETAR-Tree", "Hybrid"), col = c("black", "blue", "orange", "red"), lty = c(1, 1, 1, 2), bty = "n", horiz = TRUE)
+}
+```
+
+# 12. Uji Diebold-Mariano
+
+H0: akurasi kedua model sama. H1: akurasi kedua model berbeda. Karena ada 9 uji di tiap skenario, p-value dikoreksi dengan metode Holm, dan keputusan memakai p-value Holm.
+
+```{r}
+uji_dm <- function(tf, hybrid) {
+  pasangan <- list(c(hybrid, tf), c(hybrid, "SETAR_Tree"), c(tf, "SETAR_Tree"))
+  hasil <- data.frame()
+  for (h in c(1, 7, 30)) {
+    d <- ambil(h)
+    for (k in pasangan) {
+      e1 <- d$aktual - d[, k[1]]
+      e2 <- d$aktual - d[, k[2]]
+      dm <- dm.test(e1, e2, h = h, power = 2, varestimator = "bartlett")
+      hasil <- rbind(hasil, data.frame(Horizon = h, Model_1 = k[1], Model_2 = k[2], RMSE_1 = sqrt(mean(e1^2)), RMSE_2 = sqrt(mean(e2^2)),
+                                       DM = as.numeric(dm$statistic), p_value = as.numeric(dm$p.value)))
+    }
+  }
+  hasil$p_Holm <- p.adjust(hasil$p_value, method = "holm")
+  hasil$Keputusan <- keputusan(hasil$p_Holm)
+  hasil
+}
+knitr::kable(uji_dm("TF", "Hybrid"), digits = c(0, 0, 0, 2, 2, 3, 4, 4), caption = "Hasil utama (input diramal)")
+knitr::kable(uji_dm("TF_aktual", "Hybrid_aktual"), digits = c(0, 0, 0, 2, 2, 3, 4, 4), caption = "Pembanding (input aktual)")
+```
+
+- **Input diramal:** semua uji gagal menolak H0. Tidak ada bukti bahwa akurasi TF, SETAR-Tree, dan Hybrid berbeda di horizon 1, 7, maupun 30 hari.
+- **Input aktual:** TF dan Hybrid signifikan lebih akurat dari SETAR-Tree untuk 1 hari ke depan. Untuk 7 dan 30 hari tidak signifikan.
+- **Hybrid dan TF** tidak berbeda signifikan di semua horizon dan kedua skenario.
+
+# 13. Kesimpulan
+
+1. Model fungsi transfer yang diperoleh memakai SO2, CO, dan O3 dengan ordo (0, 0, 0), dan error ARIMA(1,1,1). Tidak ada bukti autokorelasi residual maupun korelasi residual dengan input.
+2. Ada indikasi nonlinearitas pada residual TF, sehingga residualnya dimodelkan dengan SETAR-Tree. Pada residual hybrid, linearitas tidak lagi ditolak.
+3. Pada peramalan dengan input diramal, akurasi TF, SETAR-Tree, dan Hybrid tidak berbeda signifikan.
+4. Bila nilai input diketahui, TF dan Hybrid lebih akurat dari SETAR-Tree untuk 1 hari ke depan.
+5. Hybrid tidak terbukti lebih akurat dari TF.
+
+Keterbatasan: residual TF tidak normal dan variansnya tidak konstan, data kurang dari dua tahun, dan data yang dipakai adalah indeks (ISPU), bukan konsentrasi PM2.5.
